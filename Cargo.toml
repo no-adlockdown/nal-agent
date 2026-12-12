@@ -1,0 +1,16 @@
+[workspace]
+members = ["crates/*"]
+resolver = "2"
+
+[workspace.dependencies]
+common-proto = {git = "https://github.com/no-adlockdown/nal-common.git", tag = "v0.3.0"}
+common-policy = {git = "https://github.com/no-adlockdown/nal-common.git", tag = "v0.3.0"}
+common-crypto = {git = "https://github.com/no-adlockdown/nal-common.git", tag = "v0.3.0"}
+win-common = {git = "https://github.com/no-adlockdown/nal-winbase.git", tag = "v0.3.0"}
+win-ipc = {git = "https://github.com/no-adlockdown/nal-winbase.git", tag = "v0.3.0"}
+win-acl = {git = "https://github.com/no-adlockdown/nal-winbase.git", tag = "v0.3.0"}
+rusqlite = {version="0.32",features=["bundled"]}
+
+[workspace.package]
+version = "0.3.0"
+license = "MIT OR Apache-2.0"

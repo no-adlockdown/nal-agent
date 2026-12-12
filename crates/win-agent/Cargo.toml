@@ -1,0 +1,48 @@
+[package]
+name = "win-agent"
+version.workspace = true
+license.workspace = true
+edition = "2021"
+
+[[bin]]
+name = "nal-agent"
+path = "src/main.rs"
+
+[dependencies]
+win-acl.workspace=true
+sha2="0.10"
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+common-crypto.workspace = true
+common-policy.workspace = true
+serde_json = "1"
+common-proto.workspace = true
+ed25519-dalek = "2"
+fs2 = "0.4"
+prost = "0.13"
+rand = "0.8"
+rcgen = "0.13"
+rusqlite.workspace = true
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+tonic = { version = "0.12", features = ["tls"] }
+win-telemetry = { path = "../win-telemetry" }
+
+[target.'cfg(windows)'.dependencies]
+hex = "0.4"
+roxmltree="0.20"
+uuid="1"
+wdac-engine = { path = "../wdac-engine" }
+win-common.workspace = true
+win-ipc.workspace = true
+windows-service = "0.8"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_NetworkManagement_NetManagement","Win32_System_RemoteDesktop"] }
+
+[[bin]]
+name = "nal-recover"
+path = "src/recover.rs"
+
+[dev-dependencies]
+tempfile="3"
+wdac-engine = { path = "../wdac-engine" }
+win-ipc.workspace=true
