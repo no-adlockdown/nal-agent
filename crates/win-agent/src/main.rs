@@ -353,6 +353,17 @@ fn reconcile(local: &mut Local, cred: &CredentialsLocal, enforce: bool) -> Resul
     }
 }
 
+fn heartbeat_status(
+    db: &Connection,
+    beat: HeartbeatRequest,
+) -> Result<tonic::Request<HeartbeatRequest>> {
+    let mut request = tonic::Request::new(beat);
+    request
+        .metadata_mut()
+        .insert("nal-health-v1", win_telemetry::health(db)?.parse()?);
+    Ok(request)
+}
+
 async fn tick(local: &mut Local, cred: &CredentialsLocal, enforce: bool) -> Result<()> {
     #[cfg(windows)]
     if let Err(e) = win_telemetry::collect(&mut local.db) {
@@ -425,12 +436,15 @@ async fn tick(local: &mut Local, cred: &CredentialsLocal, enforce: bool) -> Resu
                 .db
                 .query_row("SELECT highest FROM deployment", [], |r| r.get(0))?;
             let beat = c
-                .heartbeat(HeartbeatRequest {
-                    nonce: nonce.clone(),
-                    current_version: version,
-                    capabilities: Some(capabilities()?),
-                    ..Default::default()
-                })
+                .heartbeat(heartbeat_status(
+                    &local.db,
+                    HeartbeatRequest {
+                        nonce: nonce.clone(),
+                        current_version: version,
+                        capabilities: Some(capabilities()?),
+                        ..Default::default()
+                    },
+                )?)
                 .await;
             let check = async {
                 let beat = beat?.into_inner();
@@ -481,7 +495,7 @@ async fn tick(local: &mut Local, cred: &CredentialsLocal, enforce: bool) -> Resu
         }
     }
     ensure!(failures.is_empty(), "{}", failures.join(", "));
-    Ok(())
+    win_telemetry::synchronized(&local.db)
 }
 async fn run(
     state: PathBuf,

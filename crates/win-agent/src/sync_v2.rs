@@ -371,7 +371,10 @@ pub async fn sync(
         );
         let nonce = challenge.observed;
         request.nonce.clone_from(&nonce);
-        let response = c.heartbeat(request.clone()).await?.into_inner();
+        let response = c
+            .heartbeat(super::heartbeat_status(&local.db, request.clone())?)
+            .await?
+            .into_inner();
         let mut updated = false;
         if let Some(set) = response.revocations {
             updated |=
