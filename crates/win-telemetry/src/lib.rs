@@ -261,6 +261,41 @@ fn store_page(
     Ok(())
 }
 
+#[cfg(any(test, windows))]
+fn channel_page(channel: &str, output: &[u8]) -> Result<Vec<(u64, Event)>> {
+    ensure!(output.len() % 2 == 0, "truncated event output");
+    let units = output
+        .chunks_exact(2)
+        .map(|p| u16::from_le_bytes([p[0], p[1]]))
+        .collect::<Vec<_>>();
+    let xml = String::from_utf16(&units)?;
+    let xml = xml.trim_start_matches('\u{feff}').trim();
+    let doc = roxmltree::Document::parse(xml)?;
+    let root = doc.root_element();
+    ensure!(
+        root.has_tag_name("Events")
+            && root.children().all(|n| n.has_tag_name("Event")
+                || (n.is_text() && n.text().is_none_or(|s| s.trim().is_empty()))),
+        "invalid event envelope"
+    );
+    let items = parse(xml)?;
+    ensure!(
+        items.len() == root.children().filter(|n| n.is_element()).count() && items.len() <= 65,
+        "unrecognized channel records"
+    );
+    for (_, e) in &items {
+        let expected = match e.event_id {
+            3076 | 3077 => CHANNELS[0].0,
+            8002..=8004 => CHANNELS[1].0,
+            8005..=8007 => CHANNELS[2].0,
+            4688 => CHANNELS[3].0,
+            _ => anyhow::bail!("unexpected channel event"),
+        };
+        ensure!(expected == channel, "event channel mismatch");
+    }
+    Ok(items)
+}
+
 #[cfg(windows)]
 pub fn collect(db: &mut Connection) -> Result<()> {
     use std::{path::PathBuf, process::Command};
@@ -291,32 +326,7 @@ pub fn collect(db: &mut Connection) -> Result<()> {
             if !out.status.success() {
                 anyhow::bail!("channel query failed");
             }
-            ensure!(out.stdout.len() % 2 == 0, "truncated event output");
-            let units = out
-                .stdout
-                .chunks_exact(2)
-                .map(|p| u16::from_le_bytes([p[0], p[1]]))
-                .collect::<Vec<_>>();
-            let xml = String::from_utf16(&units)?;
-            let xml = xml.trim_start_matches('\u{feff}').trim();
-            ensure!(
-                cursor == 0 || !xml.is_empty(),
-                "empty page without a channel envelope"
-            );
-            let items = if xml.is_empty() {
-                Vec::new()
-            } else {
-                let parsed = parse(xml)?;
-                ensure!(
-                    parsed.len()
-                        == roxmltree::Document::parse(xml)?
-                            .descendants()
-                            .filter(|n| n.has_tag_name("Event"))
-                            .count(),
-                    "unrecognized event in channel"
-                );
-                parsed
-            };
+            let items = channel_page(channel, &out.stdout)?;
             store_page(db, channel, cursor, items)
         })();
         db.execute(
@@ -474,5 +484,29 @@ fn rollover_is_distinct_from_an_idle_channel() -> Result<()> {
         c.query_row("SELECT count(*) FROM cursor", [], |r| r.get::<_, usize>(0))?,
         0
     );
+    Ok(())
+}
+
+#[test]
+fn initial_channel_page_and_empty_envelopes() -> Result<()> {
+    let channel = CHANNELS[2].0;
+    let bytes = |xml: &str| {
+        xml.encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    for bad in ["", " ", "<Error/>", "<Events><Error/></Events>"] {
+        assert!(channel_page(channel, &bytes(bad)).is_err());
+    }
+    assert!(channel_page(channel, &bytes("<Events/>"))?.is_empty());
+    let records=(1..=65).map(|id|format!(r#"<Event><System><Provider Name="Microsoft-Windows-AppLocker"/><EventID>8006</EventID><EventRecordID>{id}</EventRecordID><TimeCreated SystemTime="2026-01-01T00:00:00Z"/></System></Event>"#)).collect::<String>();
+    let page = bytes(&format!("<Events>{records}</Events>"));
+    assert!(channel_page(CHANNELS[1].0, &page).is_err());
+    let mut db = Connection::open_in_memory()?;
+    init(&db)?;
+    store_page(&mut db, channel, 0, channel_page(channel, &page)?)?;
+    let batch = next(&db)?.unwrap();
+    assert_eq!(batch.events.len(), 65);
+    assert_eq!(batch.events[64].sequence, 65);
     Ok(())
 }
