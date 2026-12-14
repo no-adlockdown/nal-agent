@@ -15,6 +15,7 @@ pub fn init(db: &Connection) -> Result<()> {
         DELETE FROM queued_at WHERE seq=old.seq;
       END;
       CREATE TABLE IF NOT EXISTS collection(channel TEXT PRIMARY KEY, stamp INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS anchor(channel TEXT PRIMARY KEY,record INTEGER NOT NULL,stamp INTEGER NOT NULL,event_id INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS cursor(channel TEXT PRIMARY KEY, record INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS receipts(batch_id TEXT PRIMARY KEY);")?;
     Ok(())
@@ -193,6 +194,73 @@ pub fn synchronized(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+// Query includes the last accepted record. A missing anchor can mean log
+// rollover or a clear. Report uncertainty once and re-read from the oldest
+// available record on the next poll instead of guessing how many are lost.
+#[cfg(any(windows, test))]
+fn store_page(
+    db: &mut Connection,
+    channel: &str,
+    cursor: u64,
+    mut items: Vec<(u64, Event)>,
+) -> Result<()> {
+    ensure!(
+        items.windows(2).all(|pair| pair[0].0 < pair[1].0),
+        "invalid channel order"
+    );
+    if cursor != 0 {
+        let expected: Option<(i64, u32)> = db
+            .query_row(
+                "SELECT stamp,event_id FROM anchor WHERE channel=? AND record=?",
+                params![channel, cursor],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let matches = items.first().is_some_and(|(record, e)| {
+            *record == cursor && expected.is_none_or(|a| a == (e.timestamp, e.event_id))
+        });
+        if !matches {
+            let tx = db.transaction()?;
+            let timestamp = tx.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
+            enqueue(
+                &tx,
+                vec![Event {
+                    provider: "NAL.Telemetry".into(),
+                    event_id: 1,
+                    timestamp,
+                    path: channel.into(),
+                    ..Default::default()
+                }],
+            )?;
+            ensure!(
+                tx.execute(
+                    "DELETE FROM cursor WHERE channel=? AND record=?",
+                    params![channel, cursor]
+                )? == 1,
+                "stale cursor"
+            );
+            tx.execute("DELETE FROM anchor WHERE channel=?", [channel])?;
+            tx.commit()?;
+            anyhow::bail!("channel continuity unknown");
+        }
+        items.remove(0);
+    }
+    if let Some((last, stamp, id)) = items.last().map(|(n, e)| (*n, e.timestamp, e.event_id)) {
+        let tx = db.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO anchor VALUES(?,?,?,?)",
+            params![channel, last, stamp, id],
+        )?;
+        enqueue(&tx, items.into_iter().map(|(_, e)| e).collect())?;
+        tx.execute(
+            "INSERT OR REPLACE INTO cursor VALUES(?,?)",
+            params![channel, last],
+        )?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 pub fn collect(db: &mut Connection) -> Result<()> {
     use std::{path::PathBuf, process::Command};
@@ -216,33 +284,40 @@ pub fn collect(db: &mut Connection) -> Result<()> {
                     "/f:xml",
                     "/e:Events",
                     "/uni:true",
-                    "/c:64",
-                    &format!("/q:*[System[({ids}) and EventRecordID > {cursor}]]"),
+                    "/c:65",
+                    &format!("/q:*[System[({ids}) and EventRecordID >= {cursor}]]"),
                 ])
                 .output()?;
             if !out.status.success() {
                 anyhow::bail!("channel query failed");
             }
+            ensure!(out.stdout.len() % 2 == 0, "truncated event output");
             let units = out
                 .stdout
                 .chunks_exact(2)
                 .map(|p| u16::from_le_bytes([p[0], p[1]]))
                 .collect::<Vec<_>>();
             let xml = String::from_utf16(&units)?;
-            if xml.trim_matches('\u{feff}').trim().is_empty() {
-                return Ok(());
-            }
-            let items = parse(xml.trim_start_matches('\u{feff}'))?;
-            if let Some(last) = items.last().map(|(r, _)| *r) {
-                let tx = db.transaction()?;
-                enqueue(&tx, items.into_iter().map(|(_, e)| e).collect())?;
-                tx.execute(
-                    "INSERT OR REPLACE INTO cursor VALUES(?,?)",
-                    params![channel, last],
-                )?;
-                tx.commit()?;
-            }
-            Ok(())
+            let xml = xml.trim_start_matches('\u{feff}').trim();
+            ensure!(
+                cursor == 0 || !xml.is_empty(),
+                "empty page without a channel envelope"
+            );
+            let items = if xml.is_empty() {
+                Vec::new()
+            } else {
+                let parsed = parse(xml)?;
+                ensure!(
+                    parsed.len()
+                        == roxmltree::Document::parse(xml)?
+                            .descendants()
+                            .filter(|n| n.has_tag_name("Event"))
+                            .count(),
+                    "unrecognized event in channel"
+                );
+                parsed
+            };
+            store_page(db, channel, cursor, items)
         })();
         db.execute(
             "INSERT OR REPLACE INTO collection VALUES(?,unixepoch()*?)",
@@ -344,4 +419,60 @@ mod resilience {
         );
         Ok(())
     }
+}
+
+#[test]
+fn rollover_is_distinct_from_an_idle_channel() -> Result<()> {
+    let mut c = Connection::open_in_memory()?;
+    init(&c)?;
+    let channel = CHANNELS[2].0;
+    let event = Event {
+        provider: "Microsoft-Windows-AppLocker".into(),
+        event_id: 8006,
+        ..Default::default()
+    };
+    let anchor = (18, event.clone());
+    store_page(&mut c, channel, 0, vec![anchor.clone()])?;
+    store_page(&mut c, channel, 18, vec![anchor])?;
+    assert!(health(&c)?.starts_with("1,"));
+    c.execute_batch("PRAGMA query_only=ON")?;
+    assert!(store_page(&mut c, channel, 18, vec![]).is_err());
+    c.execute_batch("PRAGMA query_only=OFF")?;
+    assert_eq!(
+        c.query_row("SELECT record FROM cursor", [], |r| r.get::<_, usize>(0))?,
+        18
+    );
+    assert!(store_page(&mut c, channel, 18, vec![]).is_err());
+    assert_eq!(
+        c.query_row("SELECT count(*) FROM cursor", [], |r| r.get::<_, usize>(0))?,
+        0
+    );
+    store_page(&mut c, channel, 0, vec![(1, event)])?;
+    let b = next(&c)?.unwrap();
+    ack(
+        &c,
+        &b,
+        &EventAck {
+            last_seq: 1,
+            ack_hash: b.batch_hash.clone(),
+        },
+    )?;
+    let gap = next(&c)?.unwrap();
+    assert_eq!(gap.events[0].provider, "NAL.Telemetry");
+    assert_eq!(gap.events[0].path, channel);
+    assert_eq!(
+        c.query_row("SELECT record FROM cursor", [], |r| r.get::<_, usize>(0))?,
+        1
+    );
+    let reused = Event {
+        timestamp: 12,
+        event_id: 8007,
+        ..Default::default()
+    };
+    assert!(store_page(&mut c, channel, 1, vec![(1, reused)]).is_err());
+    assert_eq!(
+        c.query_row("SELECT count(*) FROM cursor", [], |r| r.get::<_, usize>(0))?,
+        0
+    );
+    Ok(())
 }
