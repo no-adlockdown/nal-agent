@@ -505,14 +505,16 @@ async fn tick(local: &mut Local, cred: &CredentialsLocal, enforce: bool) -> Resu
                 failures.push(format!("heartbeat: {e:#}"))
             }
         }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         for _ in 0..64 {
             let Some(b) = win_telemetry::next(&local.db)? else {
                 break;
             };
-            let ack = c
-                .report_events(tokio_stream::iter([b.clone()]))
-                .await?
-                .into_inner();
+            let ack =
+                tokio::time::timeout_at(deadline, c.report_events(tokio_stream::iter([b.clone()])))
+                    .await
+                    .context("event upload budget exhausted; retaining head for retry")??
+                    .into_inner();
             win_telemetry::ack(&local.db, &b, &ack)?;
         }
     }
@@ -560,10 +562,14 @@ async fn run(
         if once {
             return result;
         }
-        if let Err(e) = result {
+        let delay = if let Err(e) = result {
             eprintln!("{e:#}");
-        }
-        tokio::select! {_=tokio::time::sleep(Duration::from_secs(30))=>(),_=stop.changed()=>return Ok(())}
+            // Retry on the next service cycle without synchronizing a fleet.
+            25 + rand::random::<u64>() % 6
+        } else {
+            30
+        };
+        tokio::select! {_=tokio::time::sleep(Duration::from_secs(delay))=>(),_=stop.changed()=>return Ok(())}
     }
 }
 fn main() -> Result<()> {
