@@ -335,7 +335,9 @@ mod resilience {
         assert!(enqueue(&c.transaction()?, vec![Event::default()]).is_err());
         assert!(health(&c)?.starts_with("4096,"));
         ack(&c, &b, &receipt(&b))?;
-        assert_eq!(next(&c)?, Some(other));
+        assert_eq!(next(&c)?, Some(other.clone()));
+        ack(&c, &other, &receipt(&other))?;
+        assert!(health(&c)?.starts_with("4094,"));
         assert_eq!(
             c.query_row("SELECT seq FROM chain", [], |r| r.get::<_, i64>(0))?,
             2

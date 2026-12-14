@@ -353,15 +353,37 @@ fn reconcile(local: &mut Local, cred: &CredentialsLocal, enforce: bool) -> Resul
     }
 }
 
-fn heartbeat_status(
-    db: &Connection,
-    beat: HeartbeatRequest,
-) -> Result<tonic::Request<HeartbeatRequest>> {
+fn heartbeat_status(db: &Connection, beat: HeartbeatRequest) -> tonic::Request<HeartbeatRequest> {
     let mut request = tonic::Request::new(beat);
+    match win_telemetry::health(db).and_then(|v| Ok(v.parse()?)) {
+        Ok(value) => {
+            request.metadata_mut().insert("nal-health-v1", value);
+        }
+        Err(_) => eprintln!("telemetry status unavailable, sending heartbeat without diagnostics"),
+    }
     request
-        .metadata_mut()
-        .insert("nal-health-v1", win_telemetry::health(db)?.parse()?);
-    Ok(request)
+}
+
+#[test]
+fn diagnostics_are_optional() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    win_telemetry::init(&db)?;
+    let beat = HeartbeatRequest {
+        nonce: vec![42],
+        current_version: 7,
+        ..Default::default()
+    };
+    let request = heartbeat_status(&db, beat.clone());
+    assert_eq!(
+        request.metadata().get("nal-health-v1").unwrap(),
+        "0,0,0,0,0,0,0"
+    );
+    assert_eq!(request.into_inner(), beat);
+    db.execute_batch("DROP TABLE collection")?;
+    let request = heartbeat_status(&db, beat.clone());
+    assert!(request.metadata().get("nal-health-v1").is_none());
+    assert_eq!(request.into_inner(), beat);
+    Ok(())
 }
 
 async fn tick(local: &mut Local, cred: &CredentialsLocal, enforce: bool) -> Result<()> {
@@ -444,7 +466,7 @@ async fn tick(local: &mut Local, cred: &CredentialsLocal, enforce: bool) -> Resu
                         capabilities: Some(capabilities()?),
                         ..Default::default()
                     },
-                )?)
+                ))
                 .await;
             let check = async {
                 let beat = beat?.into_inner();
@@ -495,7 +517,10 @@ async fn tick(local: &mut Local, cred: &CredentialsLocal, enforce: bool) -> Resu
         }
     }
     ensure!(failures.is_empty(), "{}", failures.join(", "));
-    win_telemetry::synchronized(&local.db)
+    if win_telemetry::synchronized(&local.db).is_err() {
+        eprintln!("could not save synchronization timestamp");
+    }
+    Ok(())
 }
 async fn run(
     state: PathBuf,
