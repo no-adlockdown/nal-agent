@@ -166,5 +166,12 @@ fn reconnect_after_local_ack_failure() -> Result<()> {
     let hosts = api("hosts")?;
     assert_eq!(hosts[0]["last_seq"], 6);
     assert_eq!(hosts[0]["status"]["telemetry_v1"][0], 1);
+    // Heartbeats precede uploads. The drained queue is visible next cycle.
+    tick()?;
+    let current = api("hosts")?;
+    assert_eq!(current[0]["status"]["telemetry_v1"][0], 0);
+    assert_eq!(current[0]["status"]["telemetry_v1"][1], 0);
+    assert_eq!(current[0]["last_seq"], 6);
+    assert_eq!(api("events")?.as_array().unwrap().len(), 6);
     Ok(())
 }
