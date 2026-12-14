@@ -353,6 +353,39 @@ fn reconcile(local: &mut Local, cred: &CredentialsLocal, enforce: bool) -> Resul
     }
 }
 
+fn heartbeat_status(db: &Connection, beat: HeartbeatRequest) -> tonic::Request<HeartbeatRequest> {
+    let mut request = tonic::Request::new(beat);
+    match win_telemetry::health(db).and_then(|v| Ok(v.parse()?)) {
+        Ok(value) => {
+            request.metadata_mut().insert("nal-health-v1", value);
+        }
+        Err(_) => eprintln!("telemetry status unavailable, sending heartbeat without diagnostics"),
+    }
+    request
+}
+
+#[test]
+fn diagnostics_are_optional() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    win_telemetry::init(&db)?;
+    let beat = HeartbeatRequest {
+        nonce: vec![42],
+        current_version: 7,
+        ..Default::default()
+    };
+    let request = heartbeat_status(&db, beat.clone());
+    assert_eq!(
+        request.metadata().get("nal-health-v1").unwrap(),
+        "0,0,0,0,0,0,0"
+    );
+    assert_eq!(request.into_inner(), beat);
+    db.execute_batch("DROP TABLE collection")?;
+    let request = heartbeat_status(&db, beat.clone());
+    assert!(request.metadata().get("nal-health-v1").is_none());
+    assert_eq!(request.into_inner(), beat);
+    Ok(())
+}
+
 async fn tick(local: &mut Local, cred: &CredentialsLocal, enforce: bool) -> Result<()> {
     #[cfg(windows)]
     if let Err(e) = win_telemetry::collect(&mut local.db) {
@@ -425,12 +458,15 @@ async fn tick(local: &mut Local, cred: &CredentialsLocal, enforce: bool) -> Resu
                 .db
                 .query_row("SELECT highest FROM deployment", [], |r| r.get(0))?;
             let beat = c
-                .heartbeat(HeartbeatRequest {
-                    nonce: nonce.clone(),
-                    current_version: version,
-                    capabilities: Some(capabilities()?),
-                    ..Default::default()
-                })
+                .heartbeat(heartbeat_status(
+                    &local.db,
+                    HeartbeatRequest {
+                        nonce: nonce.clone(),
+                        current_version: version,
+                        capabilities: Some(capabilities()?),
+                        ..Default::default()
+                    },
+                ))
                 .await;
             let check = async {
                 let beat = beat?.into_inner();
@@ -481,6 +517,9 @@ async fn tick(local: &mut Local, cred: &CredentialsLocal, enforce: bool) -> Resu
         }
     }
     ensure!(failures.is_empty(), "{}", failures.join(", "));
+    if win_telemetry::synchronized(&local.db).is_err() {
+        eprintln!("could not save synchronization timestamp");
+    }
     Ok(())
 }
 async fn run(
